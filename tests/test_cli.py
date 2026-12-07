@@ -32,6 +32,21 @@ class DownloaderTests(unittest.TestCase):
             self.assertEqual([row["uuid"] for row in cli.collection(uuid, None)], ["first", "second"])
         self.assertEqual(api.call_args.kwargs["params"]["page"], 2)
 
+    def test_fetch_collection_downloads_its_members(self):
+        url = "https://pathogen.watch/collections/example-a-study"
+        with tempfile.TemporaryDirectory() as directory:
+            with (
+                patch.dict(os.environ, {"PATHOGENWATCH_API_KEY": "demo-key"}),
+                patch.object(cli, "collection", return_value=[{"uuid": "first"}, {"uuid": "second"}]) as members,
+                patch.object(cli, "download", return_value=b">example\nACGT\n") as download,
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                self.assertEqual(cli.main(["fetch", "--collection", url, "-o", directory]), 0)
+            members.assert_called_once_with("example", "demo-key")
+            self.assertEqual([call.args[0] for call in download.call_args_list], ["first", "second"])
+            self.assertEqual(sorted(p.name for p in Path(directory).iterdir()),
+                             ["first.fasta", "second.fasta"])
+
     def test_redirect_uses_a_fresh_request_and_decompresses_fasta(self):
         fasta = b">example\nACGTN\n"
         redirect = Mock(status_code=302, headers={"Location": "https://storage.example/signed"})

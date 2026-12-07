@@ -61,42 +61,40 @@ def api_json(method, path, key=None, **kwargs):
     return result
 
 
+# Finding genome IDs
+
 def records(page):
     rows = page.get("genomes")
-    if not isinstance(rows, list) or any(
-        not isinstance(row, dict)
-        or not isinstance(row.get("uuid"), str)
-        or not ID_PATTERN.fullmatch(row["uuid"])
-        for row in rows
-    ):
-        raise PathogenwatchError("The API response did not contain valid genome records.")
+    if not isinstance(rows, list):
+        raise PathogenwatchError("The API response did not contain a genome list.")
+    for row in rows:
+        if not isinstance(row, dict) or not isinstance(row.get("uuid"), str):
+            raise PathogenwatchError("A genome in the API response was missing its ID.")
+        genome_id(row["uuid"])
     return rows
 
 
 def search(organism, st, limit):
-    selected = {}
-    cursor = None
-    seen_cursors = set()
-    while len(selected) < limit:
-        params = {"limit": min(100, limit - len(selected)), "sort": "id"}
-        if cursor:
-            params["after"] = cursor
-        page = api_json("POST", "/api/search/genomes", params=params,
-                        json={"organismId": organism, "mlst": [st]})
+    query = {"organismId": organism, "mlst": [st]}
+    params = {"sort": "id"}
+    genomes = {}
+    cursors = set()
+    while len(genomes) < limit:
+        params["limit"] = min(100, limit - len(genomes))
+        page = api_json("POST", "/api/search/genomes", params=params, json=query)
         rows = records(page)
         if not rows:
             break
-        for row in rows:
-            selected[row["uuid"]] = row
+        genomes.update((row["uuid"], row) for row in rows)
         meta = page.get("meta") or {}
-        count = meta.get("count")
-        if len(selected) >= limit or (isinstance(count, int) and len(selected) >= count):
+        if len(genomes) >= limit or len(genomes) == meta.get("count"):
             break
         cursor = meta.get("endCursor")
-        if not cursor or cursor in seen_cursors:
+        if not cursor or cursor in cursors:
             raise PathogenwatchError("Search pagination stalled.")
-        seen_cursors.add(cursor)
-    return list(selected.values())[:limit]
+        cursors.add(cursor)
+        params["after"] = cursor
+    return list(genomes.values())[:limit]
 
 
 def collection(uuid, key):
@@ -104,23 +102,24 @@ def collection(uuid, key):
     size = details.get("size")
     if details.get("uuid") != uuid or type(size) is not int or size < 0:
         raise PathogenwatchError("Collection details did not match the requested ID.")
-    selected = {}
-    for number in range(1, size + 2):
-        page = api_json("GET", "/api/collections/genomes", key, params={"uuid": uuid, "page": number})
-        rows = records(page)
-        has_more = page.get("hasMore")
-        if type(has_more) is not bool or (has_more and not rows):
-            raise PathogenwatchError("Collection pagination stalled.")
-        for row in rows:
-            if row["uuid"] in selected:
-                raise PathogenwatchError("Collection pagination repeated a genome ID.")
-            selected[row["uuid"]] = row
-        if not has_more:
-            break
-    if len(selected) != size or has_more:
-        raise PathogenwatchError("Collection membership did not match its reported size.")
-    return list(selected.values())
 
+    genomes = {}
+    for number in range(1, size + 2):
+        params = {"uuid": uuid, "page": number}
+        page = api_json("GET", "/api/collections/genomes", key, params=params)
+        rows = records(page)
+        for row in rows:
+            if row["uuid"] in genomes:
+                raise PathogenwatchError("Collection pagination repeated a genome ID.")
+            genomes[row["uuid"]] = row
+        if page.get("hasMore") is False and len(genomes) == size:
+            return list(genomes.values())
+        if page.get("hasMore") is not True or not rows:
+            break
+    raise PathogenwatchError("Collection membership did not match its reported size.")
+
+
+# Downloading assemblies
 
 def validate_fasta(data):
     if data.startswith(b"\x1f\x8b"):
@@ -176,17 +175,32 @@ def save_assembly(destination, data):
 
 def read_ids(args):
     values = list(args.ids)
-    if args.ids_file == "-":
-        values.extend(line.strip() for line in sys.stdin if line.strip())
-    elif args.ids_file:
-        values.extend(line.strip() for line in Path(args.ids_file).read_text().splitlines() if line.strip())
+    if args.ids_file:
+        text = sys.stdin.read() if args.ids_file == "-" else Path(args.ids_file).read_text()
+        values.extend(line.strip() for line in text.splitlines() if line.strip())
     if not values:
-        raise ValueError("Supply at least one genome ID or a non-empty --ids-file.")
+        raise ValueError("Supply a genome ID, --ids-file, or --collection.")
     return list(dict.fromkeys(genome_id(value) for value in values))
 
 
+def require_key(key):
+    if not key and sys.stdin.isatty() and sys.stderr.isatty():
+        key = getpass("Pathogenwatch API key: ").strip()
+    if not key:
+        raise ValueError("Set PATHOGENWATCH_API_KEY or run interactively to enter your key.")
+    return key
+
+
 def fetch(args, key):
-    ids = read_ids(args)
+    if args.from_collection:
+        if args.ids or args.ids_file:
+            raise ValueError("Use --collection by itself, without genome IDs or --ids-file.")
+        uuid = collection_id(args.from_collection)
+        key = require_key(key)
+        ids = [row["uuid"] for row in collection(uuid, key)]
+    else:
+        ids = read_ids(args)
+
     args.outdir.mkdir(parents=True, exist_ok=True)
     pending = []
     for uuid in ids:
@@ -197,10 +211,8 @@ def fetch(args, key):
             pending.append((uuid, destination))
     if not pending:
         return 0
-    if not key and sys.stdin.isatty() and sys.stderr.isatty():
-        key = getpass("Pathogenwatch API key: ").strip()
-    if not key:
-        raise ValueError("Set PATHOGENWATCH_API_KEY or run interactively to enter your key.")
+
+    key = require_key(key)
     failed = False
     for uuid, destination in pending:
         try:
@@ -214,6 +226,8 @@ def fetch(args, key):
             print(f"Saved {destination}", file=sys.stderr)
     return int(failed)
 
+
+# Command-line interface
 
 def parser():
     root = argparse.ArgumentParser(prog="pw-fasta", description=__doc__)
@@ -229,8 +243,9 @@ def parser():
     members.add_argument("collection", help="Collection ID or Pathogenwatch collection URL")
     members.add_argument("--ids-only", action="store_true", help="Print one genome ID per line")
 
-    get = commands.add_parser("fetch", help="Download assemblies for genome IDs")
+    get = commands.add_parser("fetch", help="Download FASTA files from a collection or genome IDs")
     get.add_argument("ids", nargs="*", metavar="GENOME_ID")
+    get.add_argument("--collection", dest="from_collection", help="Pathogenwatch collection URL or ID")
     get.add_argument("--ids-file", help="File with one ID per line, or - to read standard input")
     get.add_argument("-o", "--outdir", type=Path, default=Path("assemblies"), help="Output directory (default: assemblies)")
     return root
