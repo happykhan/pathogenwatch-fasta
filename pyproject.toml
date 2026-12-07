@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pathogenwatch-fasta"
-version = "0.1.0"
-description = "Find Pathogenwatch genome IDs and download their assembly FASTA files"
+version = "0.2.0"
+description = "Download assembly FASTA files from a Pathogenwatch collection"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = ["requests>=2.32.4,<3"]

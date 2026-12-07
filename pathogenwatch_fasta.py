@@ -1,4 +1,4 @@
-"""Find Pathogenwatch genome IDs and download their assemblies."""
+"""Download the assembly FASTA for each genome in a Pathogenwatch collection."""
 
 import argparse
 import gzip
@@ -13,268 +13,135 @@ from urllib.parse import urlsplit
 
 import requests
 
-BASE_URL = "https://pathogen.watch"
-ID_PATTERN = re.compile(r"[A-Za-z0-9]+")
-SEQUENCE = re.compile(rb"[ACGTRYSWKMBDHVNUacgtryswkmbdhvnu.*-]+")
-
-
-class PathogenwatchError(Exception):
-    """An error safe to print without exposing a key or signed URL."""
-
-
-def genome_id(value):
-    if not ID_PATTERN.fullmatch(value):
-        raise ValueError("Genome IDs must contain only letters and digits.")
-    return value
-
-
-def collection_id(value):
-    if ID_PATTERN.fullmatch(value):
-        return value
-    url = urlsplit(value)
-    match = re.fullmatch(r"/collections?/([A-Za-z0-9]+)(?:-[^/]*)?/?", url.path)
-    if url.scheme == "https" and url.netloc in {"pathogen.watch", "next.pathogen.watch"} and match:
-        return match[1]
-    raise ValueError("Use a Pathogenwatch collection ID or collection URL.")
-
-
-def request(method, url, operation, *, timeout=30, expected=200, **kwargs):
-    try:
-        response = requests.request(method, url, timeout=timeout, allow_redirects=False, **kwargs)
-    except requests.RequestException as exc:
-        raise PathogenwatchError(f"{operation} failed ({type(exc).__name__}).") from None
-    if response.status_code != expected:
-        hint = " Check your API key and access to the record." if response.status_code in (401, 403) else ""
-        raise PathogenwatchError(f"{operation} returned HTTP {response.status_code}.{hint}")
-    return response
-
-
-def api_json(method, path, key=None, **kwargs):
-    headers = {"X-API-Key": key} if key else {}
-    response = request(method, BASE_URL + path, path, headers=headers, **kwargs)
-    try:
-        result = response.json()
-    except ValueError:
-        raise PathogenwatchError(f"{path} returned invalid JSON.") from None
-    if not isinstance(result, dict):
-        raise PathogenwatchError(f"{path} returned an unexpected response.")
-    return result
-
-
-# Finding genome IDs
-
-def records(page):
-    rows = page.get("genomes")
-    if not isinstance(rows, list):
-        raise PathogenwatchError("The API response did not contain a genome list.")
-    for row in rows:
-        if not isinstance(row, dict) or not isinstance(row.get("uuid"), str):
-            raise PathogenwatchError("A genome in the API response was missing its ID.")
-        genome_id(row["uuid"])
-    return rows
-
-
-def search(organism, st, limit):
-    query = {"organismId": organism, "mlst": [st]}
-    params = {"sort": "id"}
-    genomes = {}
-    cursors = set()
-    while len(genomes) < limit:
-        params["limit"] = min(100, limit - len(genomes))
-        page = api_json("POST", "/api/search/genomes", params=params, json=query)
-        rows = records(page)
-        if not rows:
-            break
-        genomes.update((row["uuid"], row) for row in rows)
-        meta = page.get("meta") or {}
-        if len(genomes) >= limit or len(genomes) == meta.get("count"):
-            break
-        cursor = meta.get("endCursor")
-        if not cursor or cursor in cursors:
-            raise PathogenwatchError("Search pagination stalled.")
-        cursors.add(cursor)
-        params["after"] = cursor
-    return list(genomes.values())[:limit]
-
-
-def collection(uuid, key):
-    details = api_json("GET", "/api/collections/details", key, params={"uuid": uuid})
-    size = details.get("size")
-    if details.get("uuid") != uuid or type(size) is not int or size < 0:
-        raise PathogenwatchError("Collection details did not match the requested ID.")
-
-    genomes = {}
-    for number in range(1, size + 2):
-        params = {"uuid": uuid, "page": number}
-        page = api_json("GET", "/api/collections/genomes", key, params=params)
-        rows = records(page)
-        for row in rows:
-            if row["uuid"] in genomes:
-                raise PathogenwatchError("Collection pagination repeated a genome ID.")
-            genomes[row["uuid"]] = row
-        if page.get("hasMore") is False and len(genomes) == size:
-            return list(genomes.values())
-        if page.get("hasMore") is not True or not rows:
-            break
-    raise PathogenwatchError("Collection membership did not match its reported size.")
-
-
-# Downloading assemblies
-
-def validate_fasta(data):
-    if data.startswith(b"\x1f\x8b"):
-        try:
-            data = gzip.decompress(data)
-        except (OSError, EOFError, zlib.error):
-            raise PathogenwatchError("Downloaded file contains invalid gzip data.") from None
-    header = False
-    sequence = False
-    for line in data.splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        if line.startswith(b">") and line[1:].strip() and (not header or sequence):
-            header, sequence = True, False
-        elif header and SEQUENCE.fullmatch(line):
-            sequence = True
-        else:
-            raise PathogenwatchError("Downloaded file is not nucleotide FASTA.")
-    if not sequence:
-        raise PathogenwatchError("Downloaded FASTA is missing a sequence.")
-    return data
-
-
-def download(uuid, key):
-    response = request(
-        "GET", f"{BASE_URL}/api/genomes/download/{uuid}", "Pathogenwatch assembly request",
-        expected=302, headers={"X-API-Key": key},
-    )
-    url = response.headers.get("Location", "")
-    try:
-        parsed = urlsplit(url)
-        valid = parsed.scheme == "https" and parsed.hostname and not parsed.username and not parsed.password
-    except ValueError:
-        valid = False
-    if not valid:
-        raise PathogenwatchError("Pathogenwatch did not return an HTTPS download URL.")
-    # Make a fresh request without the API key.
-    return validate_fasta(request("GET", url, "Assembly storage download", timeout=120).content)
-
-
-def save_assembly(destination, data):
-    with NamedTemporaryFile(dir=destination.parent, prefix=".pw-fasta-", delete=False) as handle:
-        temporary = Path(handle.name)
-        try:
-            handle.write(data)
-            handle.close()
-            # Publish a complete file atomically and preserve existing output.
-            os.link(temporary, destination)
-        finally:
-            temporary.unlink(missing_ok=True)
-
-
-def read_ids(args):
-    values = list(args.ids)
-    if args.ids_file:
-        text = sys.stdin.read() if args.ids_file == "-" else Path(args.ids_file).read_text()
-        values.extend(line.strip() for line in text.splitlines() if line.strip())
-    if not values:
-        raise ValueError("Supply a genome ID, --ids-file, or --collection.")
-    return list(dict.fromkeys(genome_id(value) for value in values))
-
-
-def require_key(key):
-    if not key and sys.stdin.isatty() and sys.stderr.isatty():
-        key = getpass("Pathogenwatch API key: ").strip()
-    if not key:
-        raise ValueError("Set PATHOGENWATCH_API_KEY or run interactively to enter your key.")
-    return key
-
-
-def fetch(args, key):
-    if args.from_collection:
-        if args.ids or args.ids_file:
-            raise ValueError("Use --collection by itself, without genome IDs or --ids-file.")
-        uuid = collection_id(args.from_collection)
-        key = require_key(key)
-        ids = [row["uuid"] for row in collection(uuid, key)]
-    else:
-        ids = read_ids(args)
-
-    args.outdir.mkdir(parents=True, exist_ok=True)
-    pending = []
-    for uuid in ids:
-        destination = args.outdir / f"{uuid}.fasta"
-        if destination.exists() or destination.is_symlink():
-            print(f"Skipped existing file: {destination}", file=sys.stderr)
-        else:
-            pending.append((uuid, destination))
-    if not pending:
-        return 0
-
-    key = require_key(key)
-    failed = False
-    for uuid, destination in pending:
-        try:
-            save_assembly(destination, download(uuid, key))
-        except FileExistsError:
-            print(f"Skipped existing file: {destination}", file=sys.stderr)
-        except (PathogenwatchError, OSError) as exc:
-            print(f"{uuid}: {exc}", file=sys.stderr)
-            failed = True
-        else:
-            print(f"Saved {destination}", file=sys.stderr)
-    return int(failed)
-
-
-# Command-line interface
-
-def parser():
-    root = argparse.ArgumentParser(prog="pw-fasta", description=__doc__)
-    commands = root.add_subparsers(dest="command", required=True)
-
-    find = commands.add_parser("search", help="Find public genomes by organism and MLST ST")
-    find.add_argument("--organism-id", required=True, help="Pathogenwatch organism ID")
-    find.add_argument("--st", required=True, help="MLST sequence type")
-    find.add_argument("--limit", type=int, default=5, help="Maximum records to list (default: 5)")
-    find.add_argument("--ids-only", action="store_true", help="Print one genome ID per line")
-
-    members = commands.add_parser("collection", help="List genome IDs in a collection")
-    members.add_argument("collection", help="Collection ID or Pathogenwatch collection URL")
-    members.add_argument("--ids-only", action="store_true", help="Print one genome ID per line")
-
-    get = commands.add_parser("fetch", help="Download FASTA files from a collection or genome IDs")
-    get.add_argument("ids", nargs="*", metavar="GENOME_ID")
-    get.add_argument("--collection", dest="from_collection", help="Pathogenwatch collection URL or ID")
-    get.add_argument("--ids-file", help="File with one ID per line, or - to read standard input")
-    get.add_argument("-o", "--outdir", type=Path, default=Path("assemblies"), help="Output directory (default: assemblies)")
-    return root
-
 
 def main(argv=None):
-    cli = parser()
-    args = cli.parse_args(argv)
+    """Read a collection URL or ID and save one FASTA file per genome.
+
+    Pathogenwatch first lists the genomes, then provides a temporary download
+    URL for each assembly. The API key stays with the Pathogenwatch requests.
+    Return 0 if all files are present or 1 if any assembly could not be saved.
+    """
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("collection", help="Pathogenwatch collection URL or ID")
+    parser.add_argument("-o", "--outdir", type=Path, default=Path("assemblies"),
+                        help="Folder for the FASTA files (default: assemblies)")
+    args = parser.parse_args(argv)
+
+    # 1. Extract the collection ID. The words after the ID in a shared URL
+    # are only the collection's display name.
+    collection_id = args.collection
+    if not re.fullmatch(r"[A-Za-z0-9]+", collection_id):
+        url = urlsplit(args.collection)
+        match = re.fullmatch(r"/collections?/([A-Za-z0-9]+)(?:-[^/]*)?/?", url.path)
+        if url.scheme != "https" or url.netloc not in {"pathogen.watch", "next.pathogen.watch"} or not match:
+            parser.error("Paste a Pathogenwatch collection URL or ID.")
+        collection_id = match[1]
+
+    # 2. Read the key from the environment or ask for it without echoing it.
     key = os.environ.get("PATHOGENWATCH_API_KEY", "").strip()
+    if not key and sys.stdin.isatty():
+        key = getpass("Pathogenwatch API key: ").strip()
+    if not key:
+        parser.error("Enter your API key at the prompt or set PATHOGENWATCH_API_KEY.")
+
+    api = "https://pathogen.watch/api"
+    headers = {"X-API-Key": key}
+
+    # 3. List every genome in the collection before saving any files.
+    # Compare the membership with the reported size to catch incomplete pages.
     try:
-        if args.command == "fetch":
-            return fetch(args, key)
-        if args.command == "search":
-            if args.limit < 1:
-                cli.error("--limit must be at least 1")
-            rows = search(args.organism_id, args.st, args.limit)
+        details = requests.get(f"{api}/collections/details", params={"uuid": collection_id},
+                               headers=headers, allow_redirects=False, timeout=30)
+        if details.status_code != 200:
+            raise ValueError(f"Collection details returned HTTP {details.status_code}. Check the URL and your access.")
+        size = details.json()["size"]
+        genomes = {}
+        for page_number in range(1, size + 2):
+            page = requests.get(f"{api}/collections/genomes",
+                                params={"uuid": collection_id, "page": page_number},
+                                headers=headers, allow_redirects=False, timeout=30)
+            if page.status_code != 200:
+                raise ValueError(f"Collection genomes returned HTTP {page.status_code}.")
+            batch = page.json()
+            for genome in batch["genomes"]:
+                genome_id = genome["uuid"]
+                if not re.fullmatch(r"[A-Za-z0-9]+", genome_id) or genome_id in genomes:
+                    raise ValueError("The collection contains a duplicate or invalid genome ID.")
+                genomes[genome_id] = None
+            if batch["hasMore"] is False:
+                break
         else:
-            rows = collection(collection_id(args.collection), key)
-        if not args.ids_only:
-            print("genome_id\tname")
-        for row in rows:
-            name = " ".join(str(row.get("name") or "").split())
-            print(row["uuid"] if args.ids_only else f"{row['uuid']}\t{name}")
-        if not rows:
-            print("No genomes found.", file=sys.stderr)
-        return 0
-    except (PathogenwatchError, OSError, ValueError, EOFError) as exc:
-        print(f"pw-fasta: {exc}", file=sys.stderr)
+            raise ValueError("Pathogenwatch kept returning more pages than expected.")
+        if len(genomes) != size:
+            raise ValueError(f"Pathogenwatch listed {len(genomes)} of {size} genomes. Try again.")
+        args.outdir.mkdir(parents=True, exist_ok=True)
+    except requests.RequestException as error:
+        print(f"Could not list the collection ({type(error).__name__}).", file=sys.stderr)
         return 1
+    except (KeyError, TypeError, ValueError, OSError) as error:
+        print(f"Could not list the collection or create the output folder: {error}", file=sys.stderr)
+        return 1
+
+    print(f"Found {len(genomes)} genomes. Output folder: {args.outdir}", file=sys.stderr)
+    failures = 0
+    for genome_id in genomes:
+        destination = args.outdir / f"{genome_id}.fasta"
+        if destination.exists() or destination.is_symlink():
+            print(f"Already downloaded: {destination}", file=sys.stderr)
+            continue
+
+        try:
+            # 4. Ask Pathogenwatch where to get this assembly. A 302 response
+            # contains the temporary link. Follow it ourselves, without the key.
+            redirect = requests.get(f"{api}/genomes/download/{genome_id}", headers=headers,
+                                    allow_redirects=False, timeout=30)
+            if redirect.status_code != 302:
+                raise ValueError(f"Pathogenwatch returned HTTP {redirect.status_code}.")
+            link = redirect.headers.get("Location", "")
+            parsed_link = urlsplit(link)
+            if parsed_link.scheme != "https" or not parsed_link.hostname or parsed_link.username is not None:
+                raise ValueError("Pathogenwatch did not provide a valid HTTPS download link.")
+            response = requests.get(link, allow_redirects=False, timeout=120)
+            if response.status_code != 200:
+                raise ValueError(f"File storage returned HTTP {response.status_code}.")
+
+            # 5. Decompress gzip if needed. Each FASTA entry should have a
+            # header beginning with > and at least one line of sequence.
+            fasta = response.content
+            if fasta.startswith(b"\x1f\x8b"):
+                fasta = gzip.decompress(fasta)
+            entries = fasta.split(b"\n>")
+            for entry in entries:
+                header, newline, sequence = entry.partition(b"\n")
+                bases = b"".join(sequence.split())
+                if not newline or not header.lstrip(b">").strip() or not re.fullmatch(rb"[ACGTURYSWKMBDHVN.*-]+", bases, re.I):
+                    raise ValueError("The downloaded file is not nucleotide FASTA.")
+            if not fasta.startswith(b">"):
+                raise ValueError("The downloaded file is missing a FASTA header.")
+
+            # 6. Write a temporary file first, so a failed write leaves no
+            # partial FASTA. Publish the finished file without replacing one
+            # another run may have written in the meantime.
+            temporary = None
+            try:
+                with NamedTemporaryFile(dir=args.outdir, delete=False) as handle:
+                    temporary = Path(handle.name)
+                    handle.write(fasta)
+                os.link(temporary, destination)
+            finally:
+                if temporary is not None:
+                    temporary.unlink(missing_ok=True)
+            print(f"Saved: {destination}", file=sys.stderr)
+        except FileExistsError:
+            print(f"Already downloaded: {destination}", file=sys.stderr)
+        except (requests.RequestException, OSError, EOFError, zlib.error) as error:
+            print(f"{genome_id}: download or write failed ({type(error).__name__}).", file=sys.stderr)
+            failures += 1
+        except ValueError as error:
+            print(f"{genome_id}: {error}", file=sys.stderr)
+            failures += 1
+
+    return int(failures > 0)
 
 
 if __name__ == "__main__":

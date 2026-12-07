@@ -1,10 +1,10 @@
 # Download FASTA files from Pathogenwatch
 
-You'll need Python 3.10 or newer, your Pathogenwatch API key and a link to your collection.
+Give the script a **Pathogenwatch collection URL** and your **Pathogenwatch API key**. It saves one assembly FASTA per genome in an `assemblies/` folder.
 
-## 1. Install
+## Install once
 
-On macOS or Linux, open a terminal and run:
+Requires Python 3.10 or later and Git. On macOS or Linux, run:
 
 ```sh
 python3 -m venv .venv
@@ -12,29 +12,18 @@ source .venv/bin/activate
 python -m pip install "git+https://github.com/happykhan/pathogenwatch-fasta.git"
 ```
 
-## 2. Download your collection
+## Run
 
-Copy the URL of your collection from Pathogenwatch and use it in place of the example URL below.
-
-```sh
-pw-fasta fetch --collection 'https://pathogen.watch/collections/jX5cwsoyJ1KDquMqssUzAD-ellington-et-al-2015'
-```
-
-Enter your API key when prompted. The terminal hides it as you type. Look in the `assemblies/` folder for one `.fasta` file per genome. If a download fails, rerun the same command. It skips files you already have.
-
-## Download specific genomes
-
-Replace `GENOME_ID` with a Pathogenwatch genome ID. For a list, put one ID per line in a text file.
+Copy the URL from your collection and replace the example below.
 
 ```sh
-pw-fasta fetch GENOME_ID
-pw-fasta fetch --ids-file genome-ids.txt
+pw-fasta 'https://pathogen.watch/collections/jX5cwsoyJ1KDquMqssUzAD-ellington-et-al-2015'
 ```
 
-To get IDs from a public search, run the example below for the first five *Klebsiella pneumoniae* ST147 matches. Then use the `--ids-file` command above.
+Enter your key when prompted. The terminal hides the key as you type. Open `assemblies/` to find your files. If a download fails, run the same command again. It skips files already present.
 
-```sh
-pw-fasta search --organism-id 573 --st 147 --ids-only > genome-ids.txt
-```
+Add `-o my-folder` to choose a different output folder. For a batch job, set `PATHOGENWATCH_API_KEY` using your job's secret manager.
 
-Use `pw-fasta fetch --help` to see the options. For a batch job, set `PATHOGENWATCH_API_KEY` through your shell or job's secret manager so the command can run without a prompt.
+## Read the script
+
+[Open the Python file](pathogenwatch_fasta.py). Read the numbered comments in `main()` from top to bottom. They walk through reading the link, listing the genomes, downloading each assembly and writing the FASTA file.
