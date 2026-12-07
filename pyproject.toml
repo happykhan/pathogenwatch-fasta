@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pathogenwatch-fasta"
-version = "0.2.0"
-description = "Download assembly FASTA files from a Pathogenwatch collection"
+version = "0.3.0"
+description = "Download assembly FASTA files from Pathogenwatch"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = ["requests>=2.32.4,<3"]
@@ -15,7 +15,7 @@ license = {file = "LICENSE"}
 Repository = "https://github.com/happykhan/pathogenwatch-fasta"
 
 [project.scripts]
-pw-fasta = "pathogenwatch_fasta:main"
+pw-fasta = "download_collection:main"
 
 [tool.setuptools]
-py-modules = ["pathogenwatch_fasta"]
+py-modules = ["download_collection", "download_genome"]

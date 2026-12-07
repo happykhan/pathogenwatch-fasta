@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from pathogenwatch_fasta import main
+from download_collection import main
 
 
 def response(status=200, *, data=None, content=b"", location=""):
@@ -28,7 +28,7 @@ class CollectionTests(unittest.TestCase):
     def run_cli(self, replies):
         with (
             patch.dict(os.environ, {"PATHOGENWATCH_API_KEY": "example-key"}),
-            patch("pathogenwatch_fasta.requests.get", side_effect=replies) as get,
+            patch("download_collection.requests.get", side_effect=replies) as get,
             contextlib.redirect_stderr(io.StringIO()) as messages,
         ):
             status = main(self.command)

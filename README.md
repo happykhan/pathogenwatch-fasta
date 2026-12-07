@@ -1,29 +1,31 @@
 # Download FASTA files from Pathogenwatch
 
-Give the script a **Pathogenwatch collection URL** and your **Pathogenwatch API key**. It saves one assembly FASTA per genome in an `assemblies/` folder.
+Choose the script that matches what you have. Each script works on its own and asks for your Pathogenwatch API key when you run it.
 
-## Install once
+## Set up once
 
-Requires Python 3.10 or later and Git. On macOS or Linux, run:
+Open a script below and click **Download raw file** on GitHub. In a terminal, go to the folder where you saved it. On macOS or Linux, run these commands once to install `requests` in a Python environment for the scripts.
 
 ```sh
 python3 -m venv .venv
 source .venv/bin/activate
-python -m pip install "git+https://github.com/happykhan/pathogenwatch-fasta.git"
+python3 -m pip install requests
 ```
 
-## Run
+## I have one genome ID
 
-Copy the URL from your collection and replace the example below.
+Save [download_genome.py](download_genome.py). Replace `GENOME_ID` with the ID in the genome page's address. The script saves `GENOME_ID.fasta` in your current folder.
 
 ```sh
-pw-fasta 'https://pathogen.watch/collections/jX5cwsoyJ1KDquMqssUzAD-ellington-et-al-2015'
+python3 download_genome.py GENOME_ID
 ```
 
-Enter your key when prompted. The terminal hides the key as you type. Open `assemblies/` to find your files. If a download fails, run the same command again. It skips files already present.
+## I have a collection link
 
-Add `-o my-folder` to choose a different output folder. For a batch job, set `PATHOGENWATCH_API_KEY` using your job's secret manager.
+Save [download_collection.py](download_collection.py). Copy the full link from the collection page and put it between the quotes. The script saves one FASTA per genome in `assemblies/`.
 
-## Read the script
+```sh
+python3 download_collection.py 'PASTE_COLLECTION_URL_HERE'
+```
 
-[Open the Python file](pathogenwatch_fasta.py). Read the numbered comments in `main()` from top to bottom. They walk through reading the link, listing the genomes, downloading each assembly and writing the FASTA file.
+The terminal hides your key while you type. If a download fails, rerun the same command. Both scripts skip files already downloaded.
